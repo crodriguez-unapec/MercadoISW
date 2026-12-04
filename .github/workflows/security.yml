@@ -36,6 +36,30 @@ jobs:
             exit 1
           fi
 
+      # ---- FASE 2 - DevSecOps: SAST ----------------------------------------------------------
+      # Semgrep con reglas OWASP Top 10 + C# + detección de secretos. JwtLab.cs está excluido
+      # a propósito: es la PoC insegura de Fase 1 (JWT alg:none / secreto hardcodeado), gateada
+      # por LAB_MODE y documentada en docs/AMENAZAS.md; bloquear el pipeline por el propio
+      # hallazgo que el laboratorio existe para demostrar no tendría sentido. Todo el código no
+      # marcado como LAB_MODE sí se audita y debe pasar en ERROR.
+      - name: SAST - Semgrep (OWASP Top 10 + C#)
+        shell: bash
+        run: |
+          pip install --quiet semgrep
+          semgrep --config p/owasp-top-ten --config p/csharp --config p/secrets \
+            --severity ERROR --error .
+
+      # ---- FASE 2 - DevSecOps: SCA (dependencias) --------------------------------------------
+      - name: SCA - dotnet list package --vulnerable
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet list package --vulnerable --include-transitive 2>&1 | tee sca-report.txt
+          if grep -qi "has the following vulnerable packages" sca-report.txt; then
+            echo "Vulnerable NuGet dependencies found."
+            exit 1
+          fi
+
       - name: Build Docker image
         run: docker build -t isw-store:ci .
 
@@ -51,3 +75,28 @@ jobs:
             --exit-code 1 \
             --format table \
             isw-store:ci
+
+      # ---- FASE 2 - DevSecOps: DAST ------------------------------------------------------------
+      # Levanta el stack completo (app + SQL Server + Redis) con docker compose y corre un ZAP
+      # Baseline Scan contra el contenedor real, igual que se haría contra un ambiente de staging.
+      - name: Start stack for DAST
+        shell: bash
+        run: |
+          echo "DB_PASSWORD=Ci_$(openssl rand -hex 12)!" > .env
+          echo "LAB_MODE=false" >> .env
+          docker compose up -d --build
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8080/api/config > /dev/null; then echo "App is up"; break; fi
+            sleep 5
+          done
+
+      - name: DAST - OWASP ZAP Baseline Scan
+        uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: 'http://127.0.0.1:8080'
+          cmd_options: '-a'
+          fail_action: true
+
+      - name: Stop stack
+        if: always()
+        run: docker compose down -v

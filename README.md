@@ -80,7 +80,7 @@ También se puede abrir `IswStore.csproj` en Visual Studio compatible con .NET 1
 | Cliente A | cliente@demo.local | Cliente123! |
 | Cliente B | cliente2@demo.local | Cliente123! |
 
-No reutilizar estas cuentas/contraseñas para despliegues reales. Las contraseñas se guardan como PBKDF2 con sal, no en texto plano.
+No reutilizar estas cuentas/contraseñas para despliegues reales. Las contraseñas se guardan con bcrypt (cost factor 12, ver Fase 2).
 
 ## Fase 1: laboratorio de pentesting (SOLO local)
 
@@ -91,20 +91,58 @@ Cambiar `LAB_MODE=true` en `.env` y reiniciar con `docker compose up -d --build 
 - **IDOR/BOLA:** no se comprueba pertenencia en `/api/cart/{userId}` ni rol en `/api/admin`.
 - **Autenticación débil:** sin limitación de intentos y revelación de cuentas existentes.
 
-**JWT débil / `alg: none` no está implementado.** La sesión usa cookies, así que este requisito del curso sigue pendiente; se necesita introducir JWT en una rama de laboratorio separada y después sustituirlo por JWT RS256 seguro en la defensa. No se debe declarar una PoC de JWT si no existe.
+**JWT débil / `alg: none` (implementado como laboratorio aparte):** la sesión normal de la app sigue usando cookies; el JWT inseguro vive en endpoints separados bajo `/api/lab/jwt-*` (ver `JwtLab.cs`), activos solo con `LAB_MODE=true`, para no mezclar el auth real con el vulnerable.
+
+- `POST /api/lab/jwt-login` con `{ "email": "...", "password": "..." }` devuelve un JWT HS256 firmado con un secreto débil hardcodeado (`isw2026`, ver `JwtLab.cs`).
+- `GET /api/lab/jwt-whoami` con header `Authorization: Bearer <token>` devuelve el id/rol/nombre que trae el token, sin volver a consultar la base de datos.
+- `GET /api/lab/jwt-admin` con el mismo header: si el rol del token es `Admin`, devuelve datos administrativos. El servidor confía en el campo `alg` que declara el propio token (no fuerza un algoritmo esperado), así que:
+  - **Ataque A (alg:none):** decodificar el token, poner `role` en `Admin` en el payload, cambiar el header a `{"alg":"none","typ":"JWT"}`, reconstruir como `header.payload.` (firma vacía) y llamar a `/api/lab/jwt-admin` — el servidor la acepta sin verificar ninguna firma.
+  - **Ataque B (secreto débil):** si se descubre el secreto `isw2026` (está en el código fuente), se puede firmar cualquier payload con HMACSHA256 y forjar un token admin válido aunque el bypass `alg:none` se corrija.
+
+Esta es la PoC exigida para Fase 1. La corrección definitiva en Fase 2 (RS256, allow-list de algoritmos, verificación contra la base de datos, expiración de 15 min y refresh token rotativo) debe reemplazar `JwtLab.cs`, no solo parchearlo.
 
 Mantener laboratorio expuesto solo a `127.0.0.1`. No realizar pruebas contra terceros. No usar datos reales.
 
-## Fase 2: estado real
+## Fase 2: Secure Coding + DevSecOps (implementado)
 
-**Incluido:** consultas LINQ parametrizadas fuera del laboratorio, escape de comentarios, CSP básica, autorización por rol y propiedad, bloqueo temporal de login tras cinco fallos, hash PBKDF2, `.gitignore`, Docker multi-stage con usuario no root, pipeline inicial de build + Trivy base.
+**Secure Coding:**
 
-**Pendiente para rúbrica completa:** JWT RS256 de 15 minutos, refresh rotativo en BD, 2FA TOTP, bcrypt 12 o Argon2id (PBKDF2 actual no cumple el algoritmo solicitado), rate limiting Redis, gestor de secretos/vault, CSRF antiforgery, cookies Secure bajo HTTPS real, políticas ABAC más completas, migraciones EF, suite de tests, revisión de concurrencia/stock y autorización granular, SAST Semgrep/SonarQube con 2 High demostrados y corregidos, SCA real de paquetes, ZAP DAST automatizado, Trivy de la imagen construida y evidencias ASVS L2. El archivo CI es inicial, **no** un pipeline final completo.
+| Requisito | Implementación |
+|---|---|
+| Consultas parametrizadas + ORM + whitelist | LINQ de EF Core fuera de `LAB_MODE`; `Valid()`/`Is()` como whitelist |
+| CSP, HttpOnly, Secure, SameSite | + `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `Strict-Transport-Security` |
+| RBAC + ABAC | `Is(user, roles)` por rol + comparación de propietario (`SellerId`/`UserId`) por endpoint |
+| Hash de contraseñas | **bcrypt, cost factor 12** (`BCrypt.Net-Next`), reemplaza PBKDF2. **Requiere `docker compose down -v` la primera vez** (ver nota abajo) |
+| Rate limiting + bloqueo | Contador Redis (`INCR`+`EXPIRE`), 5 intentos/15 min, con fallback a memoria si Redis no responde; mismo mecanismo protege la verificación 2FA |
+| 2FA TOTP | `Otp.NET` (RFC 6238): `GET /api/2fa/setup`, `POST /api/2fa/enable`, `POST /api/2fa/disable`; el login exige el código cuando está habilitado |
+| JWT seguro | `JwtSecure.cs`: RS256 (clave privada 2048 bits), algoritmo forzado por el servidor, expiración 15 min, refresh token rotativo (hash SHA-256 en `RefreshTokens`) con detección de reutilización. Endpoints `/api/secure/login`, `/api/secure/refresh`, `/api/secure/logout`, `/api/secure/whoami` |
+| Gestión de secretos | Variables de entorno + GitHub Actions Secrets; sin `.env` en el repo. Vault no implementado (desproporcionado para el alcance académico), documentado como mejora futura |
+
+**DevSecOps (`.github/workflows/security.yml`):**
+
+- **SAST:** Semgrep (`p/owasp-top-ten` + `p/csharp` + `p/secrets`), modo `--error`. `JwtLab.cs` excluido a propósito (`.semgrepignore`): es el hallazgo de Fase 1 que la tarea exige demostrar, no un defecto a corregir.
+- **SCA:** `dotnet list package --vulnerable --include-transitive`.
+- **DAST:** OWASP ZAP Baseline Scan contra el stack real (`docker compose`) levantado en el runner.
+- **Docker hardening:** ya existía multi-stage + usuario no-root; se agregó `cap_drop: [ALL]` + `no-new-privileges` en `docker-compose.yml`, y Trivy sigue bloqueando ante `CRITICAL`.
+
+**Pendiente/fuera de alcance:** Vault/KMS dedicado, anti-CSRF explícito (mitigado por `SameSite=Lax` + API JSON), rehash gradual de contraseñas en producción (aquí se usa un corte limpio vía `docker compose down -v`), suite de tests automatizados, migraciones EF formales. Ver `Informe_Blue_Team_Fase2.docx` para el detalle antes/después, la carta de remediación y el mapeo OWASP ASVS L2.
+
+### Migración de contraseñas (bcrypt)
+
+El cambio de PBKDF2 a bcrypt **no es compatible hacia atrás**: un hash PBKDF2 existente no se puede verificar con bcrypt. Para desplegar Fase 2 por primera vez:
+
+```
+docker compose down -v
+docker compose up --build -d
+```
+
+Esto recrea el volumen de SQL Server y reseed-ea las 4 cuentas de prueba con hash bcrypt. Es una migración de credenciales intencional (ver Informe Blue Team), no un defecto.
 
 ## Estructura
 
-- `Models.cs`: entidades y DbContext.
+- `Models.cs`: entidades y DbContext (incluye `RefreshToken` y campos 2FA de Fase 2).
 - `Program.cs`: endpoints API, auth y modo local de laboratorio.
+- `JwtSecure.cs`: JWT seguro de Fase 2 (RS256 + refresh rotativo), reemplazo corregido de `JwtLab.cs`.
 - `wwwroot/`: frontend HTML/CSS/JS responsive.
 - `Dockerfile`, `docker-compose.yml`: despliegue local.
 - `.github/workflows/security.yml`: pipeline inicial.

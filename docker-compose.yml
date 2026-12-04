@@ -6,6 +6,12 @@ services:
       MSSQL_SA_PASSWORD: ${DB_PASSWORD:?Defina DB_PASSWORD en .env}
     volumes:
       - sql_data:/var/opt/mssql
+  # FASE 2 - Secure Coding: backend del rate limiting distribuido de /api/login (ver Program.cs).
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    security_opt:
+      - no-new-privileges:true
   app:
     build: .
     ports:
@@ -14,7 +20,15 @@ services:
       ASPNETCORE_ENVIRONMENT: Development
       LAB_MODE: ${LAB_MODE:-false}
       ConnectionStrings__Default: "Server=db,1433;Database=IswStore;User Id=sa;Password=${DB_PASSWORD};TrustServerCertificate=True;Encrypt=True"
+      REDIS_CONNECTION: "redis:6379,abortConnect=false,connectTimeout=3000"
     depends_on:
       - db
+      - redis
+    # FASE 2 - Docker hardening adicional (el Dockerfile ya corre como usuario no-root y usa
+    # multi-stage build; esto añade endurecimiento a nivel de runtime del contenedor).
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 volumes:
   sql_data:

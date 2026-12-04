@@ -1,0 +1,6 @@
+# JwtLab.cs es la PoC deliberadamente insegura de Fase 1 (JWT alg:none / secreto hardcodeado),
+# gateada por LAB_MODE y documentada en docs/AMENAZAS.md y README.md. Es el hallazgo que la
+# tarea exige demostrar, así que se excluye del gate de SAST a propósito (riesgo aceptado y
+# documentado) en vez de "arreglarse" — lo que la rompería como PoC. El resto del código SÍ se
+# audita en el pipeline.
+JwtLab.cs
